@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,8 @@ TEXT_BINARY = BUILD_DIR / "extract_pdf_text"
 QUESTION_PATTERN = re.compile(r"^[問間]\s*(\d{1,3})(?!から)")
 ANSWER_PATTERN = re.compile(r"問\s*(\d{1,3})\s*([アイウエ])")
 OPTION_PATTERN = re.compile(r"^[アイウエ]\s*(.+)$")
+OPTION_START_PATTERN = re.compile(r"^([アイウエ工1IlＩｌHＨ])\s*(.*)$")
+SUBITEM_START_PATTERN = re.compile(r"^([a-eA-Eａ-ｅｃＣ©])[\s\.、)]*(.*)$")
 
 LEFT_RIGHT_PADDING = 24
 TOP_PADDING = 28
@@ -77,6 +80,10 @@ def compile_ocr_tool() -> None:
 
 def normalize_text(text: str) -> str:
     return re.sub(r"\s+", "", text)
+
+
+def normalize_key(text: str) -> str:
+    return normalize_text(unicodedata.normalize("NFKC", text)).lower()
 
 
 def normalize_question_number(number: int, seen_numbers: set[int]) -> int:
@@ -303,7 +310,7 @@ def crop_segments(
                 "questionNumber": start.number,
                 "image": f"assets/questions/{year}/q{start.number:03d}.webp",
                 "summary": summary,
-                "ocrLines": [line["text"] for line in sort_question_lines(ocr_lines)],
+                "ocrLines": sort_question_lines(ocr_lines),
             }
         )
 
@@ -319,6 +326,16 @@ def sort_question_lines(lines: list[dict]) -> list[dict]:
             line["x"],
         ),
     )
+
+
+def clean_sentence(text: str) -> str:
+    return re.sub(r"[。．]+$", "", text.strip())
+
+
+def cleaned_summary(summary: str) -> str:
+    cleaned = summary.strip()
+    cleaned = re.sub(r"^[問間]\s*[0-9０-９!！]+\s*", "", cleaned)
+    return cleaned
 
 
 def looks_like_option_line(text: str) -> bool:
@@ -360,41 +377,368 @@ def build_summary(number: int, lines: list[dict]) -> str:
     return compact[:96] + ("…" if len(compact) > 96 else "")
 
 
-def extract_correct_option_text(ocr_lines: list[dict], correct_label: str) -> str:
+def normalize_option_label(label: str) -> str:
+    normalized = unicodedata.normalize("NFKC", label)
+    if normalized in {"1", "I", "l", "ｌ", "Ｉ", "|"}:
+        return "イ"
+    if normalized in {"H", "Ｈ"}:
+        return "エ"
+    if normalized == "工":
+        return "エ"
+    return normalized
+
+
+def normalize_subitem_label(label: str) -> str:
+    normalized = unicodedata.normalize("NFKC", label)
+    if normalized in {"©", "c", "C", "ｃ", "Ｃ"}:
+        return "c"
+    return normalized.lower()
+
+
+def is_meta_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if stripped.startswith("－") and stripped.endswith("－"):
+        return True
+    return False
+
+
+def extract_option_texts(ocr_lines: list[dict]) -> dict[str, str]:
+    option_texts: dict[str, list[str]] = {}
+    current_label = ""
+    current_page_index = -1
+    current_y = 0.0
+    current_x = 0.0
+    options_started = False
+
     for line in sort_question_lines(ocr_lines):
-        text = normalize_text(line["text"])
-        match = OPTION_PATTERN.match(text)
+        text = clean_sentence(line["text"])
+        if is_meta_line(text):
+            continue
+
+        if options_started and line["pageIndex"] != current_page_index:
+            break
+
+        match = OPTION_START_PATTERN.match(text)
         if not match:
+            same_page = line["pageIndex"] == current_page_index
+            close_enough = 0 <= (current_y - line["y"]) <= 0.08
+            similar_indent = line["x"] >= max(0.0, current_x - 0.03)
+            if current_label and same_page and close_enough and similar_indent and not QUESTION_PATTERN.match(normalize_text(text)):
+                option_texts[current_label].append(text)
+                current_y = line["y"]
+            else:
+                current_label = ""
             continue
-        label = text[0]
-        if label != correct_label:
+
+        label = normalize_option_label(match.group(1))
+        body = clean_sentence(match.group(2))
+        current_label = label
+        current_page_index = line["pageIndex"]
+        current_y = line["y"]
+        current_x = line["x"]
+        options_started = True
+        option_texts.setdefault(label, [])
+        if body:
+            option_texts[label].append(body)
+
+    joined: dict[str, str] = {}
+    for label, parts in option_texts.items():
+        compact_parts: list[str] = []
+        for part in parts:
+            if compact_parts and part == compact_parts[-1]:
+                continue
+            compact_parts.append(part)
+        joined[label] = clean_sentence("".join(compact_parts))
+    return joined
+
+
+def extract_subitems(ocr_lines: list[dict]) -> dict[str, str]:
+    subitems: dict[str, list[str]] = {}
+    current_label = ""
+
+    for line in sort_question_lines(ocr_lines):
+        text = clean_sentence(line["text"])
+        if is_meta_line(text):
             continue
-        option_text = match.group(1).strip()
-        if 1 <= len(option_text) <= 80:
-            return option_text
+        if OPTION_START_PATTERN.match(text):
+            break
+
+        match = SUBITEM_START_PATTERN.match(text)
+        if match:
+            label = normalize_subitem_label(match.group(1))
+            body = clean_sentence(match.group(2))
+            current_label = label
+            subitems.setdefault(label, [])
+            if body:
+                subitems[label].append(body)
+            continue
+
+        if current_label and not QUESTION_PATTERN.match(normalize_text(text)):
+            subitems[current_label].append(text)
+
+    return {label: clean_sentence("".join(parts)) for label, parts in subitems.items()}
+
+
+def extract_correct_option_text(ocr_lines: list[dict], correct_label: str) -> str:
+    return extract_option_texts(ocr_lines).get(correct_label, "")
+
+
+TERM_GLOSSARY = {
+    "aml(anti-moneylaundering)": "資金洗浄やテロ資金供与を防ぐために、取引の監視や本人確認を行う取組です。",
+    "apiエコノミー": "API を通じて企業やサービス同士が機能やデータを連携し、新しい価値や収益機会を生み出す考え方です。",
+    "ble": "Bluetooth Low Energy の略で、低消費電力で近距離通信を行う Bluetooth の仕様です。",
+    "cio": "Chief Information Officer の略で、企業の情報戦略や IT 投資を統括する責任者です。",
+    "crl": "Certificate Revocation List の略で、失効したデジタル証明書の一覧です。",
+    "csirt": "セキュリティ事故に対応するための専門チームで、原因調査や被害拡大防止を担います。",
+    "dbms": "データベースを作成、更新、検索、制御するためのソフトウェアです。",
+    "devops": "開発と運用が連携し、自動化を取り入れながら継続的に価値提供する考え方です。",
+    "dns": "ドメイン名やホスト名と IP アドレスを対応付ける仕組みです。",
+    "ea(enterprisearchitecture)": "企業全体の業務とシステムの構造を整理し、あるべき姿と移行計画を明確にする考え方です。",
+    "erpシステム": "会計、人事、生産、販売などの基幹業務情報を統合管理するシステムです。",
+    "faq": "よくある質問とその回答をまとめたものです。",
+    "ftp": "ファイルをネットワーク経由で送受信するためのプロトコルです。",
+    "gdpr": "EU の一般データ保護規則で、個人データの取扱いに関するルールを定めています。",
+    "gpu": "画像処理を中心に並列計算を高速に行うためのプロセッサです。",
+    "ids": "不正アクセスや異常な通信を検知し、管理者へ通知する仕組みです。",
+    "isms": "情報セキュリティを継続的に管理・改善するためのマネジメントシステムです。",
+    "m2m": "機器同士がネットワーク経由で情報をやり取りする仕組みです。",
+    "mtbsi": "IT サービスのインシデントとインシデントの間隔を表す指標です。",
+    "ocr": "画像中の文字を認識してテキストデータに変換する技術です。",
+    "oss": "ソースコードが公開され、利用や改変、再配布が一定条件の下で認められるソフトウェアです。",
+    "pki": "公開鍵暗号方式を用いて、電子証明書の発行や失効管理を行う基盤です。",
+    "psk": "無線 LAN の接続時に使う事前共有鍵で、パスフレーズとして設定します。",
+    "raido": "複数台のディスクをまとめて利用し、性能向上や冗長化を図る技術です。",
+    "rfp": "発注側が目的や要件を整理し、ベンダーに提案を依頼するための文書です。",
+    "rpa": "定型的な業務手順をソフトウェアロボットで自動化する仕組みです。",
+    "rss": "Web ページの更新情報や要約を配信するためのフォーマットです。",
+    "sla": "サービス提供者と利用者の間で、品質や提供水準を取り決めた合意です。",
+    "tcp/ip": "インターネットで標準的に使われる通信プロトコル群です。",
+    "wpa2": "無線 LAN で用いられる暗号化・認証方式の一つで、WEP より安全性が高い規格です。",
+    "リーンスタートアップ": "最小限の製品やサービスで仮説検証を素早く繰り返しながら事業を改善していく手法です。",
+    "インバウンド需要": "訪日外国人の消費によって生まれる需要や経済効果を指します。",
+    "主成分分析": "多数の変数を少数の指標に要約し、データの傾向を捉えやすくする分析手法です。",
+    "フリーミアム": "基本機能を無料で提供し、追加機能や上位機能を有料で提供するビジネスモデルです。",
+    "情報リテラシー": "情報を収集、評価、活用し、適切に発信するための基礎的な能力です。",
+    "総資本回転率": "総資本を使ってどれだけ効率よく売上を上げたかを示す指標です。",
+    "バブルチャート": "三つ以上のデータ項目を、位置や円の大きさで同時に表現できるグラフです。",
+    "ipo": "未上場企業が初めて株式を公開し、証券取引所に上場することです。",
+    "不正競争防止法": "営業秘密や限定提供データの保護、不正な模倣や表示の防止などを定めた法律です。",
+    "bpmn": "業務プロセスを標準化された記法で表現するモデリング手法です。",
+    "散布図": "二つの数値データの関係を点で表し、相関の有無や傾向を確認する図です。",
+    "リバースエンジニアリング": "既存の製品やプログラムを解析し、設計や仕様を明らかにする手法です。",
+    "リファクタリング": "外部仕様を変えずに、内部構造を改善して保守性を高める作業です。",
+    "ドライブバイダウンロード": "悪意ある Web サイトを閲覧しただけで、利用者の端末にマルウェアを送り込む攻撃です。",
+    "クラスタリング": "複数のコンピュータを連携させて、全体として一つのシステムのように動作させる構成です。",
+    "ポジショニング": "競合との違いが伝わるように、自社製品の立ち位置を明確にすることです。",
+    "可用性": "必要なときにシステムやサービスを利用できる度合いです。",
+    "プロトタイピング": "早い段階で試作品を作り、利用者の要求や使い勝手を確認する開発手法です。",
+    "チャットボット": "利用者の質問に対し、ソフトウェアが自動で応答する仕組みです。",
+    "基盤モデル": "大量のデータで事前学習され、幅広い用途に転用できる AI モデルです。",
+    "レプリケーション": "データベースの内容を複製して、複数の環境で同期させる仕組みです。",
+    "ディープラーニング": "多層のニューラルネットワークを使って特徴量を自動学習する機械学習の手法です。",
+}
+
+
+def normalize_prompt_head(summary: str) -> str:
+    head = cleaned_summary(summary)
+    head = re.sub(r"(として、?(最も)?適切なものはどれか。?)$", "", head)
+    head = re.sub(r"(のうち、?(最も)?適切なものはどれか。?)$", "", head)
+    head = re.sub(r"(ものはどれか。?)$", "", head)
+    head = re.sub(r"(はどれか。?)$", "", head)
+    head = re.sub(r"(を何と呼ぶか。?)$", "", head)
+    head = re.sub(r"(を何というか。?)$", "", head)
+    return clean_sentence(head)
+
+
+def is_numeric_or_formula(text: str) -> bool:
+    normalized = normalize_key(text)
+    if not normalized:
+        return False
+    if re.fullmatch(r"[0-9,./%$*()+\-]+", normalized):
+        return True
+    if any(symbol in normalized for symbol in ("$", "*", "+", "-", "/", "%")) and re.search(r"\d", normalized):
+        return True
+    return False
+
+
+def is_descriptive_phrase(text: str) -> bool:
+    cleaned = clean_sentence(text)
+    if not cleaned:
+        return False
+    if any(token in cleaned for token in ("、", "。", "である", "こと", "ため", "よう", "される", "している", "できる", "用いる", "行う", "管理する", "対応する", "仕組み")):
+        return True
+    if len(cleaned) > 18 and re.search(r"[ぁ-ん]", cleaned):
+        return True
+    return False
+
+
+def looks_like_subitem_selection(text: str) -> bool:
+    normalized = normalize_key(text)
+    return bool(re.fullmatch(r"[a-e](?:[、,，]\s*[a-e]){0,4}", normalized))
+
+
+def is_term_like(text: str) -> bool:
+    cleaned = clean_sentence(text)
+    if not cleaned:
+        return False
+    if is_numeric_or_formula(cleaned):
+        return False
+    if is_descriptive_phrase(cleaned):
+        return False
+    if looks_like_subitem_selection(cleaned):
+        return False
+    if len(cleaned) == 1:
+        return False
+    if len(cleaned) > 32:
+        return False
+    return True
+
+
+def split_subitem_selection(text: str) -> list[str]:
+    normalized = normalize_key(text)
+    if not looks_like_subitem_selection(normalized):
+        return []
+    return [part for part in re.split(r"[、,，]", normalized) if part]
+
+
+def build_subitem_explanation(correct_option_text: str, subitems: dict[str, str]) -> str:
+    labels = split_subitem_selection(correct_option_text)
+    if not labels:
+        return ""
+
+    parts: list[str] = []
+    for label in labels:
+        description = subitems.get(label, "")
+        if description:
+            parts.append(f"{label} は「{description}」です")
+        else:
+            parts.append(f"{label} が該当します")
+    selected = "、".join(labels)
+    return f"正解の組合せは {selected} で、" + "、".join(parts) + "。"
+
+
+def build_glossary_note(term: str) -> str:
+    return TERM_GLOSSARY.get(normalize_key(term), "")
+
+
+def build_definition_from_summary(summary: str, correct_option_text: str) -> str:
+    summary_text = cleaned_summary(summary)
+    answer = clean_sentence(correct_option_text)
+    if not answer:
+        return ""
+
+    role_match = re.search(r"^(?P<term>.+?)の役割に関する記述", summary_text)
+    if role_match:
+        term = clean_sentence(role_match.group("term"))
+        return f"{term} の役割は、{answer}ことです。"
+
+    function_match = re.search(r"^(?P<term>.+?)の機能として", summary_text)
+    if function_match:
+        term = clean_sentence(function_match.group("term"))
+        return f"{term} の機能は、{answer}ことです。"
+
+    purpose_match = re.search(r"^(?P<term>.+?)の目的として", summary_text)
+    if purpose_match:
+        term = clean_sentence(purpose_match.group("term"))
+        return f"{term} の目的は、{answer}ことです。"
+
+    patterns = [
+        r"^(?P<term>.+?)の説明として",
+        r"^(?P<term>.+?)に関する記述として",
+        r"^(?P<term>.+?)の役割として",
+        r"^(?P<term>.+?)の特徴として",
+        r"^(?P<term>.+?)の説明は",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, summary_text)
+        if match:
+            term = clean_sentence(match.group("term"))
+            return f"{term} は、{answer}。"
+
+    list_match = re.search(r"^(?P<head>.+?)として(?P<term>[A-Za-z0-9/]+)がある", summary_text)
+    if list_match:
+        term = clean_sentence(list_match.group("term"))
+        if "デジタル証明書" in summary_text:
+            return f"{term} は、{answer}デジタル証明書の情報を公開するリストです。"
+
+    example_match = re.search(r"^(?P<term>.+?)の事例として", summary_text)
+    if example_match:
+        term = clean_sentence(example_match.group("term"))
+        glossary_note = build_glossary_note(term)
+        base = f"{answer} は、{term}の事例です。"
+        if glossary_note:
+            return base + glossary_note
+        return base
+
+    if is_term_like(answer):
+        head = normalize_prompt_head(summary_text)
+        if head and not looks_like_subitem_selection(answer):
+            return f"{answer} は、{head}です。"
+        glossary_note = build_glossary_note(answer)
+        if glossary_note:
+            return f"{answer} は、{glossary_note}"
+        return ""
+
     return ""
 
 
-def build_explanation(summary: str, correct_label: str, correct_option_text: str) -> str:
+def build_numeric_explanation(summary: str, correct_option_text: str) -> str:
+    answer = clean_sentence(correct_option_text)
+    if not is_numeric_or_formula(answer):
+        return ""
+    return f"表や条件を式に置き換えて計算すると、答えは {answer} になります。"
+
+
+def build_explanation(
+    summary: str,
+    correct_label: str,
+    correct_option_text: str,
+    subitems: dict[str, str],
+) -> str:
+    summary_text = cleaned_summary(summary)
+    sentences = [f"この問題は「{summary_text}」を問う設問です。"]
+
     if correct_option_text:
-        return f"この問題は「{summary}」を問う設問です。正解は{correct_label}で、選択肢「{correct_option_text}」が条件に合います。"
-    return f"この問題は「{summary}」を問う設問です。正解は{correct_label}です。"
+        sentences.append(f"正解は{correct_label}で、選択肢は「{correct_option_text}」です。")
+    else:
+        sentences.append(f"正解は{correct_label}です。")
+
+    detail = build_subitem_explanation(correct_option_text, subitems)
+    if not detail:
+        detail = build_numeric_explanation(summary_text, correct_option_text)
+    if not detail:
+        detail = build_definition_from_summary(summary_text, correct_option_text)
+    if not detail and correct_option_text:
+        glossary_note = build_glossary_note(correct_option_text)
+        if glossary_note:
+            detail = f"{clean_sentence(correct_option_text)} は、{glossary_note}"
+
+    if detail:
+        sentences.append(detail)
+
+    return "".join(sentences)
 
 
 def enrich_with_answers(questions: list[dict], answers: dict[int, str]) -> list[dict]:
     enriched: list[dict] = []
     for question in questions:
         correct_label = answers[question["questionNumber"]]
+        ocr_lines = question.pop("ocrLines")
         correct_option_text = extract_correct_option_text(
-            [
-                {"pageIndex": 0, "text": text, "x": 0, "y": 0, "height": 0}
-                for text in question.pop("ocrLines")
-            ],
+            ocr_lines,
             correct_label,
         )
+        subitems = extract_subitems(ocr_lines)
         question["correctAnswer"] = correct_label
         question["correctOptionText"] = correct_option_text
-        question["explanation"] = build_explanation(question["summary"], correct_label, correct_option_text)
+        question["explanation"] = build_explanation(
+            question["summary"],
+            correct_label,
+            correct_option_text,
+            subitems,
+        )
         enriched.append(question)
     return enriched
 
