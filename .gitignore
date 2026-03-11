@@ -2,4 +2,5 @@
 .build/
 .cache/
 .venv/
+__pycache__/
 tmp/
