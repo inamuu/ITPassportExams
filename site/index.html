@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <base href="./" />
+    <title>ITパスポート過去問クイズ</title>
+    <meta
+      name="description"
+      content="ITパスポート過去問を年度別・ランダム出題で解けるクイズサイトです。"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Outfit:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="hero">
+        <p class="eyebrow">IPA 過去問ドリル</p>
+        <h1>ITパスポート過去問クイズ</h1>
+        <p class="hero-copy">
+          年度と問題数を選んで、ランダム出題で一気に解けます。図表は問題画像のまま表示し、解答後に正誤と簡易説明を確認できます。
+        </p>
+      </header>
+
+      <main id="app" class="app-shell">
+        <section class="panel panel-loading">
+          <p>問題データを読み込んでいます...</p>
+        </section>
+      </main>
+    </div>
+
+    <template id="setup-template">
+      <section class="panel setup-panel">
+        <div class="panel-header">
+          <div>
+            <p class="panel-kicker">START</p>
+            <h2>出題条件を選択</h2>
+          </div>
+          <p class="panel-note">複数年度をまとめて出題できます。</p>
+        </div>
+
+        <div class="option-block">
+          <h3>年度</h3>
+          <div class="year-grid" data-year-list></div>
+        </div>
+
+        <div class="option-block">
+          <h3>問題数</h3>
+          <div class="count-grid" data-count-list></div>
+        </div>
+
+        <div class="setup-footer">
+          <p class="helper-text" data-selection-summary></p>
+          <button class="primary-button" type="button" data-start-button>クイズを始める</button>
+        </div>
+      </section>
+    </template>
+
+    <template id="quiz-template">
+      <section class="panel quiz-panel">
+        <div class="quiz-head">
+          <div>
+            <p class="panel-kicker">QUESTION</p>
+            <h2 data-progress-label></h2>
+          </div>
+          <button class="ghost-button" type="button" data-reset-button>最初に戻る</button>
+        </div>
+
+        <div class="progress-track">
+          <div class="progress-bar" data-progress-bar></div>
+        </div>
+
+        <div class="question-meta">
+          <span class="meta-pill" data-year-pill></span>
+          <span class="meta-pill subtle" data-number-pill></span>
+        </div>
+
+        <p class="summary-text" data-summary-text></p>
+
+        <div class="question-figure">
+          <img data-question-image alt="出題画像" />
+        </div>
+
+        <div class="answer-grid" data-answer-grid></div>
+
+        <section class="feedback-card hidden" data-feedback-card>
+          <p class="feedback-status" data-feedback-status></p>
+          <p class="feedback-answer" data-feedback-answer></p>
+          <p class="feedback-text" data-feedback-text></p>
+          <button class="primary-button next-button" type="button" data-next-button></button>
+        </section>
+      </section>
+    </template>
+
+    <template id="result-template">
+      <section class="panel result-panel">
+        <div class="panel-header">
+          <div>
+            <p class="panel-kicker">RESULT</p>
+            <h2>結果</h2>
+          </div>
+          <button class="ghost-button" type="button" data-reset-button>もう一度選び直す</button>
+        </div>
+
+        <div class="score-wrap">
+          <p class="score-label">正答数</p>
+          <p class="score-value"><span data-score-count></span><span class="score-total" data-score-total></span></p>
+          <p class="score-rate" data-score-rate></p>
+        </div>
+
+        <section class="review-list" data-review-list></section>
+      </section>
+    </template>
+
+    <script src="./app.js" type="module"></script>
+  </body>
+  </html>
